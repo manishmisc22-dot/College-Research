@@ -1,0 +1,217 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>CSV Spreadsheet Viewer</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    :root { font-family: system-ui, Arial, sans-serif; color: #222; }
+    body { margin: 20px; }
+    header { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    input[type=text] { width:520px; max-width:60vw; padding:8px; }
+    button { padding:8px 12px; cursor:pointer; }
+    #controls { margin-top:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    #tableWrap { margin-top:18px; overflow:auto; max-height:60vh; border:1px solid #e0e0e0; }
+    table { border-collapse:collapse; width:100%; min-width:600px; }
+    th, td { padding:8px 10px; border-bottom:1px solid #eee; text-align:left; }
+    th { background:#fafafa; position:sticky; top:0; z-index:1; cursor:pointer; user-select:none; }
+    th.sort-asc::after { content: " ▲"; font-size:0.8em; color:#666 }
+    th.sort-desc::after { content: " ▼"; font-size:0.8em; color:#666 }
+    #search { padding:8px; width:220px; }
+    .small { font-size:0.9em; color:#555; }
+    .pager { display:flex; gap:8px; align-items:center; }
+    .hidden { display:none; }
+    @media (max-width:600px){ input[type=text]{ width:100% } table{ min-width:unset } }
+  </style>
+  <!-- PapaParse for robust CSV parsing -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.2/papaparse.min.js" integrity="sha512-3s0b8xHz9m7qz+Qx0g0o8kz3bU2qO7VfIuQZf0F6K7X7h7vX9q5i1s0c5uYhP3qYhKc8X0ZtqV8fKqkGxqQxg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+</head>
+<body>
+  <header>
+    <h2>Spreadsheet Viewer</h2>
+    <span class="small">Reads a published Google Sheets CSV</span>
+  </header>
+
+  <div id="controls">
+    <label for="csvUrl">CSV URL</label>
+    <input id="csvUrl" type="text" value="https://docs.google.com/spreadsheets/d/e/2PACX-1vTtivyfD5vTYC_Z-mSgJc24_QPLxGcr-KKZ9G4_T5HXXB7Gm82YbOXDLQbo1W9kvrZhs3EmWhuxfY4Q/pub?output=csv" />
+    <button id="loadBtn">Load</button>
+
+    <input id="search" placeholder="Search all columns..." />
+    <button id="exportJson">Export JSON</button>
+    <button id="exportCsv">Export CSV</button>
+
+    <div class="pager" style="margin-left:auto">
+      <button id="prevPage">◀ Prev</button>
+      <span id="pageInfo" class="small">Page 1</span>
+      <button id="nextPage">Next ▶</button>
+      <label class="small" style="margin-left:8px">Rows per page:
+        <select id="pageSize">
+          <option>20</option><option>50</option><option>100</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <div id="tableWrap"><div id="tableContainer" style="padding:8px">No data loaded</div></div>
+
+<script>
+(() => {
+  const csvUrlInput = document.getElementById('csvUrl');
+  const loadBtn = document.getElementById('loadBtn');
+  const tableContainer = document.getElementById('tableContainer');
+  const searchInput = document.getElementById('search');
+  const exportJsonBtn = document.getElementById('exportJson');
+  const exportCsvBtn = document.getElementById('exportCsv');
+  const prevPageBtn = document.getElementById('prevPage');
+  const nextPageBtn = document.getElementById('nextPage');
+  const pageInfo = document.getElementById('pageInfo');
+  const pageSizeSelect = document.getElementById('pageSize');
+
+  let headers = [];
+  let rows = []; // raw rows (arrays)
+  let filtered = []; // rows after search
+  let sortState = { col: -1, dir: 0 }; // dir: 0 none, 1 asc, -1 desc
+  let page = 1;
+
+  function renderTable() {
+    if (!headers.length) {
+      tableContainer.innerHTML = '<p class="small">No data</p>';
+      return;
+    }
+    const pageSize = parseInt(pageSizeSelect.value, 10);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    page = Math.min(Math.max(1, page), totalPages);
+
+    const start = (page - 1) * pageSize;
+    const visible = filtered.slice(start, start + pageSize);
+
+    let html = '<table><thead><tr>';
+    headers.forEach((h, i) => {
+      const cls = (i === sortState.col) ? (sortState.dir === 1 ? 'sort-asc' : 'sort-desc') : '';
+      html += `<th data-col="${i}" class="${cls}">${escapeHtml(h||'')}</th>`;
+    });
+    html += '</tr></thead><tbody>';
+    visible.forEach(r => {
+      html += '<tr>';
+      headers.forEach((_, i) => html += '<td>' + escapeHtml(r[i] ?? '') + '</td>');
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    tableContainer.innerHTML = html;
+
+    pageInfo.textContent = `Page ${page} of ${totalPages} — ${filtered.length.toLocaleString()} rows`;
+    // attach header click handlers for sorting
+    tableContainer.querySelectorAll('th').forEach(th => th.addEventListener('click', () => {
+      const col = Number(th.getAttribute('data-col'));
+      if (sortState.col === col) sortState.dir = -sortState.dir || 1;
+      else { sortState.col = col; sortState.dir = 1; }
+      applySort();
+      renderTable();
+    }));
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'})[c]);
+  }
+
+  function applySearch() {
+    const q = (searchInput.value || '').trim().toLowerCase();
+    if (!q) filtered = rows.slice();
+    else {
+      filtered = rows.filter(r => r.some(cell => String(cell ?? '').toLowerCase().includes(q)));
+    }
+    applySort();
+    page = 1;
+    renderTable();
+  }
+
+  function applySort() {
+    if (sortState.col < 0 || sortState.dir === 0) return;
+    const c = sortState.col;
+    filtered.sort((a,b) => {
+      const A = (a[c] ?? '').toString().toLowerCase();
+      const B = (b[c] ?? '').toString().toLowerCase();
+      if (!isNaN(Number(A)) && !isNaN(Number(B))) {
+        return sortState.dir * (Number(A) - Number(B));
+      }
+      return sortState.dir * (A < B ? -1 : A > B ? 1 : 0);
+    });
+  }
+
+  function loadFromUrl(url) {
+    tableContainer.innerHTML = '<p class="small">Loading…</p>';
+    Papa.parse(url, {
+      download: true,
+      skipEmptyLines: true,
+      complete: function(result) {
+        if (!result || !result.data || result.data.length === 0) {
+          tableContainer.innerHTML = '<p style="color:red">No data returned</p>';
+          return;
+        }
+        headers = result.data[0].map(h => h ?? '');
+        rows = result.data.slice(1).map(r => {
+          // normalize row length to headers length
+          const out = new Array(headers.length);
+          for (let i=0;i<headers.length;i++) out[i] = r[i] ?? '';
+          return out;
+        });
+        filtered = rows.slice();
+        sortState = { col: -1, dir: 0 };
+        page = 1;
+        renderTable();
+      },
+      error: function(err) {
+        tableContainer.innerHTML = '<p style="color:red">Error loading CSV: ' + escapeHtml(err.message||err) + '</p>';
+      }
+    });
+  }
+
+  // Exports
+  function exportJSON() {
+    const out = [headers, ...filtered];
+    const obj = filtered.map(r => {
+      const o = {};
+      headers.forEach((h,i) => o[h || `col${i+1}`] = r[i] ?? '');
+      return o;
+    });
+    const blob = new Blob([JSON.stringify(obj, null, 2)], {type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    downloadUrl(url, 'sheet.json');
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  function exportCSV() {
+    const csv = Papa.unparse([headers, ...filtered]);
+    const blob = new Blob([csv], {type:'text/csv'});
+    const url = URL.createObjectURL(blob);
+    downloadUrl(url, 'sheet.csv');
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  function downloadUrl(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  // Event wiring
+  loadBtn.addEventListener('click', () => {
+    const url = csvUrlInput.value.trim();
+    if (!url) return alert('Please enter CSV URL');
+    loadFromUrl(url);
+  });
+  searchInput.addEventListener('input', () => applySearch());
+  exportJsonBtn.addEventListener('click', exportJSON);
+  exportCsvBtn.addEventListener('click', exportCSV);
+  prevPageBtn.addEventListener('click', () => { page = Math.max(1, page-1); renderTable(); });
+  nextPageBtn.addEventListener('click', () => { page = page + 1; renderTable(); });
+  pageSizeSelect.addEventListener('change', () => { page = 1; renderTable(); });
+
+  // Auto-load initial URL
+  loadFromUrl(csvUrlInput.value.trim());
+})();
+</script>
+</body>
+</html>
